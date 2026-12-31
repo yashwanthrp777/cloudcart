@@ -3,22 +3,26 @@ name: CloudCart AI CI/CD
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: cloudcart-production
+  cancel-in-progress: false
+
 jobs:
+
   build-and-push:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout source code
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Login to Docker Hub
+      - name: Docker Hub login
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
           DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
@@ -27,7 +31,56 @@ jobs:
             -u "$DOCKER_USERNAME" --password-stdin
 
       - name: Build Docker image
-        run: docker build -t yashwanthrp/cloudcart-ai:latest .
+        run: |
+          docker build \
+            -t yashwanthrp/cloudcart-ai:${{ github.sha }} \
+            -t yashwanthrp/cloudcart-ai:latest .
 
       - name: Push Docker image
-        run: docker push yashwanthrp/cloudcart-ai:latest
+        run: |
+          docker push yashwanthrp/cloudcart-ai:${{ github.sha }}
+          docker push yashwanthrp/cloudcart-ai:latest
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Deploy to EC2 using SSM
+        env:
+          INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
+          IMAGE: yashwanthrp/cloudcart-ai:${{ github.sha }}
+        run: |
+          jq -n --arg image "$IMAGE" '{
+            commands: [
+              "set -e",
+              ("docker pull " + $image),
+              "docker rm -f cloudcart || true",
+              ("docker run -d --restart unless-stopped --name cloudcart -p 80:80 " + $image),
+              "curl --fail --retry 10 --retry-connrefused http://localhost"
+            ]
+          }' > parameters.json
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters file://parameters.json \
+            --query "Command.CommandId" \
+            --output text)
+
+          aws ssm wait command-executed \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$INSTANCE_ID"
+
+      - name: Deployment completed
+        run: echo "CloudCart deployed successfully"
